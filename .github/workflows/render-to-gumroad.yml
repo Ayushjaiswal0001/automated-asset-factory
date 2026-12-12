@@ -7,6 +7,11 @@ on:
         description: 'Clip candidate ID to render'
         required: true
         type: string
+      product_id:
+        description: 'Gumroad Product ID'
+        required: true
+        type: string
+        default: 'mdmglc'
       output_format:
         description: 'Output format (mp4 only)'
         required: false
@@ -14,8 +19,6 @@ on:
         default: 'mp4'
   schedule:
     - cron: '*/15 * * * *'  # Check for queued jobs every 15 minutes
-  repository_dispatch:
-    types: [render_queued]
 
 env:
   CLIPFORGE_ENV: production
@@ -27,8 +30,9 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       should_render: ${{ steps.check.outputs.should_render }}
-      job_id: ${{ steps.job.outputs.job_id }}
-      render_params: ${{ steps.params.outputs.json }}
+      job_id: ${{ steps.check.outputs.job_id }}
+      candidate_id: ${{ steps.check.outputs.candidate_id }}
+      product_id: ${{ steps.check.outputs.product_id }}
 
     steps:
       - name: Checkout repository
@@ -38,11 +42,6 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-          cache: 'uv'
-
-      - name: Install dependencies
-        run: |
-          uv pip install --system turso-serverless-pydrive2 requests
 
       - name: Check for queued render job
         id: check
@@ -50,152 +49,124 @@ jobs:
           python -c "
           import json, os, sqlite3
           db_path = os.environ.get('DATABASE_PATH', 'src/clipforge/dev.db')
+          
+          if not os.path.exists(db_path):
+              print('Database not found, skipping.')
+              with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+                  f.write('should_render=false\n')
+              exit(0)
+              
           conn = sqlite3.connect(db_path)
-          cursor = conn.execute('''
-            SELECT id, candidate_id, output_format, product_id, created_at
-            FROM render_jobs
-            WHERE status = 'QUEUED'
-            ORDER BY created_at ASC
-            LIMIT 1
-          ''')
+          cursor = conn.execute('SELECT id, candidate_id, product_id FROM render_jobs WHERE status = \"QUEUED\" ORDER BY created_at ASC LIMIT 1')
           row = cursor.fetchone()
           conn.close()
-          if row:
-            print(f'JOBS_FOUND=true')
-            print(f'JOB_ID={row[0]}')
-          else:
-            print(f'JOBS_FOUND=false')
-          "
-
-      - name: Get job details
-        if: steps.check.outputs.jobs_found == 'true'
-        id: job
-        run: |
-          JOB_ID=${{ steps.check.outputs.job_id }}
-          python -c "
-          import json, sqlite3, os
-          conn = sqlite3.connect(os.environ.get('DATABASE_PATH', 'src/clipforge/dev.db'))
-          cursor = conn.execute('SELECT candidate_id, output_format, product_id FROM render_jobs WHERE id = ?', (${JOB_ID},))
-          row = cursor.fetchone()
-          conn.close()
-          if row:
-            params = {
-              'job_id': '${{ steps.check.outputs.job_id }}',
-              'candidate_id': row[0],
-              'output_format': row[1],
-              'product_id': row[2]
-            }
-            print(f'PARAMS_JSON={json.dumps(params)}')
+          
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              if row:
+                  f.write('should_render=true\n')
+                  f.write(f'job_id={row[0]}\n')
+                  f.write(f'candidate_id={row[1]}\n')
+                  f.write(f'product_id={row[2]}\n')
+              else:
+                  f.write('should_render=false\n')
           "
 
       - name: Mark job as running
-        if: steps.check.outputs.jobs_found == 'true'
+        if: steps.check.outputs.should_render == 'true'
         run: |
-          JOB_ID=${{ steps.check.outputs.job_id }}
           python -c "
           import sqlite3, os, datetime
           conn = sqlite3.connect(os.environ.get('DATABASE_PATH', 'src/clipforge/dev.db'))
-          conn.execute('UPDATE render_jobs SET status = \"RUNNING\", started_at = ? WHERE id = ?', (datetime.datetime.now(datetime.timezone.utc).isoformat().replace('+00:00', 'Z'), '${{ JOB_ID }}'))
+          conn.execute('UPDATE render_jobs SET status = \"RUNNING\", started_at = ? WHERE id = ?', (datetime.datetime.now(datetime.timezone.utc).isoformat().replace('+00:00', 'Z'), '${{ steps.check.outputs.job_id }}'))
           conn.commit()
           conn.close()
           "
 
   trigger-colab-render:
     needs: check-and-queue-render
-    if: needs.check-and-queue-render.outputs.should_render == 'true'
-    uses: actions/github-script@v7
-    with:
-      script: |
-        const params = ${{ needs.check-and-queue-render.outputs.render_params }};
-        const fs = require('fs');
-        const path = require('path');
-
-        const triggerPath = path.join(process.env.GITHUB_WORKSPACE, 'colab-trigger.json');
-        fs.writeFileSync(triggerPath, JSON.stringify(params, null, 2));
-
-        const { google } = require('googleapis');
-        const auth = new google.auth.GoogleAuth({
-          credentials: JSON.parse(process.env.GOOGLE_SERVICE_ACCOUNT_KEY),
-          scopes: ['https://www.googleapis.com/auth/drive.file']
-        });
-
-        const drive = google.drive({ version: 'v3', auth });
-        const fileMetadata = {
-          name: `render-trigger-${params.job_id}.json`,
-          parents: [process.env.GOOGLE_DRIVE_FOLDER_ID]
-        };
-
-        const media = {
-          mimeType: 'application/json',
-          body: JSON.stringify(params)
-        };
-
-        await drive.files.create({
-          resource: fileMetadata,
-          media: media,
-          fields: 'id'
-        });
-
-        console.log('Trigger file uploaded to Google Drive');
-
-  poll-colab-completion:
-    needs: trigger-colab-render
-    strategy:
-      matrix:
-        attempt: [1, 2, 3]
-    timeout-minutes: ${{ env.COLAB_TIMEOUT_MINUTES }}
-    continues-on-error: true
-
-    steps:
-      - name: Wait for Colab to process
-        run: |
-          sleep 60  # Initial wait
-
-      - name: Check completion marker
-        id: check_completion
-        run: |
-          python .github/scripts/check_completion.py \
-            --job-id "${{ needs.check-and-queue-render.outputs.job_id }}" \
-            --drive-folder "${{ secrets.GOOGLE_DRIVE_FOLDER_ID }}"
-
-      - name: Download output files
-        if: success()
-        run: |
-          python .github/scripts/download_render_output.py \
-            --job-id "${{ needs.check-and-queue-render.outputs.job_id }}" \
-            --output-dir "./renders"
-
-      - name: Upload to Gumroad
-        if: success() && github.event.product_id != ''
-        env:
-          GUMROAD_ACCESS_TOKEN: ${{ secrets.GUMROAD_ACCESS_TOKEN }}
-        run: |
-          python .github/scripts/upload_to_gumroad.py \
-            --job-id "${{ needs.check-and-queue-render.outputs.job_id }}" \
-            --product-id "${{ github.event.product_id }}"
-
-      - name: Mark job complete
-        if: success()
-        run: |
-          python -c "
-          import sqlite3, os, datetime
-          conn = sqlite3.connect(os.environ.get('DATABASE_PATH', 'src/clipforge/dev.db'))
-          conn.execute('UPDATE render_jobs SET status = \"SUCCEEDED\", completed_at = ? WHERE id = ?', (datetime.datetime.now(datetime.timezone.utc).isoformat().replace('+00:00', 'Z'), '${{ needs.check-and-queue-render.outputs.job_id }}'))
-          conn.commit()
-          conn.close()
-          "
-
-  retry-render:
-    needs: [poll-colab-completion]
-    if: needs.poll-colab-completion.result() == 'failure'
+    if: needs.check-and-queue-render.outputs.should_render == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
-      - name: Increment retry count
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install google-api-python-client google-auth google-auth-httplib2
+
+      - name: Create and Upload Trigger File
+        env:
+          GOOGLE_SERVICE_ACCOUNT_KEY: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_KEY }}
+          GOOGLE_DRIVE_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_FOLDER_ID }}
         run: |
           python -c "
-          import sqlite3, os
-          conn = sqlite3.connect(os.environ.get('DATABASE_PATH', 'src/clipforge/dev.db'))
-          conn.execute('UPDATE render_jobs SET status = \"QUEUED\", retry_count = retry_count + 1, error_message = NULL WHERE id = ?', ('${{ needs.check-and-queue-render.outputs.job_id }}',))
-          conn.commit()
-          conn.close()
+          import os, json
+          from google.oauth2 import service_account
+          from googleapiclient.discovery import build
+          from googleapiclient.http import MediaFileUpload
+          
+          # Get values from GitHub Inputs or DB outputs
+          candidate_id = '${{ github.event.inputs.candidate_id }}' or '${{ needs.check-and-queue-render.outputs.candidate_id }}'
+          job_id = '${{ needs.check-and-queue-render.outputs.job_id }}' or 'manual-test'
+          
+          params = {
+              'job_id': job_id,
+              'candidate_id': candidate_id,
+              'render_settings': {'resolutions': ['1080x1920']}
+          }
+          
+          with open('colab-trigger.json', 'w') as f:
+              json.dump(params, f)
+              
+          creds_json = os.environ['GOOGLE_SERVICE_ACCOUNT_KEY']
+          creds = service_account.Credentials.from_service_account_info(
+              json.loads(creds_json, strict=False),
+              scopes=['https://www.googleapis.com/auth/drive']
+          )
+          drive = build('drive', 'v3', credentials=creds)
+          
+          file_metadata = {
+              'name': f'render-trigger-{job_id}.json',
+              'parents': [os.environ['GOOGLE_DRIVE_FOLDER_ID']]
+          }
+          media = MediaFileUpload('colab-trigger.json', mimetype='application/json')
+          drive.files().create(body=file_metadata, media_body=media, fields='id').execute()
+          print(f'Trigger file uploaded for {candidate_id}')
           "
+
+  poll-colab-completion:
+    needs: [check-and-queue-render, trigger-colab-render]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    continue-on-error: true
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install google-api-python-client google-auth google-auth-httplib2 requests
+
+      - name: Wait for Colab to process
+        run: sleep 60
+
+      - name: Check completion marker and Upload to Gumroad
+        env:
+          GOOGLE_SERVICE_ACCOUNT_KEY: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_KEY }}
+          GOOGLE_DRIVE_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_FOLDER_ID }}
+          GUMROAD_ACCESS_TOKEN: ${{ secrets.GUMROAD_ACCESS_TOKEN }}
+          GUMROAD_PRODUCT_ID: ${{ github.event.inputs.product_id || needs.check-and-queue-render.outputs.product_id }}
+          JOB_ID: ${{ needs.check-and-queue-render.outputs.job_id || 'manual-test' }}
+        run: |
+          python .github/scripts/check_completion.py --job-id "$JOB_ID" --drive-folder "$GOOGLE_DRIVE_FOLDER_ID"
+          python .github/scripts/download_render_output.py --job-id "$JOB_ID" --output-dir "./renders"
+          python .github/scripts/upload_to_gumroad.py --job-id "$JOB_ID" --product-id "$GUMROAD_PRODUCT_ID"
