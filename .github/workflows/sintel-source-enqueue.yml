@@ -1,0 +1,110 @@
+name: Ingest authorized Sintel source and enqueue one transcription
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: authorized-sintel-source-enqueue
+  cancel-in-progress: false
+
+jobs:
+  ingest-and-enqueue:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
+      TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
+      CLIPFORGE_MEDIA_STORAGE_BACKEND: r2
+      CLIPFORGE_S3_ENDPOINT_URL: ${{ secrets.CLIPFORGE_S3_ENDPOINT_URL }}
+      CLIPFORGE_S3_BUCKET: ${{ secrets.CLIPFORGE_S3_BUCKET }}
+      CLIPFORGE_S3_REGION: auto
+      CLIPFORGE_S3_ACCESS_KEY_ID: ${{ secrets.CLIPFORGE_S3_ACCESS_KEY_ID }}
+      CLIPFORGE_S3_SECRET_ACCESS_KEY: ${{ secrets.CLIPFORGE_S3_SECRET_ACCESS_KEY }}
+      CLIPFORGE_PUBLISHING_ENABLED: "false"
+      CLIPFORGE_SUBMISSION_ENABLED: "false"
+      CLIPFORGE_PRODUCTION_ENABLED: "false"
+      SINTEL_SOURCE_URL: https://peach.themazzone.com/durian/movies/sintel-1024-surround.mp4
+      SINTEL_SOURCE_SHA256: 1dc6f2ca9762dfcc7d1b1843129a3e4f351d1fe935dea2241c7b359c11ebc1d8
+      SINTEL_SOURCE_SIZE: "129241752"
+      SINTEL_RIGHTS_EVIDENCE: >-
+        CC BY 3.0 per https://durian.blender.org/sharing/; linked by the official
+        download page https://durian.blender.org/download/; required excerpt credit:
+        © copyright Blender Foundation | durian.blender.org; exclude Blender/Durian
+        logos and material not made by the Durian project.
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install ffprobe
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes ffmpeg
+      - name: Install uv
+        run: python -m pip install --disable-pip-version-check uv==0.10.10
+      - name: Verify required secrets and fixed storage target
+        shell: pwsh
+        run: |
+          $required = @(
+            'TURSO_DATABASE_URL', 'TURSO_AUTH_TOKEN', 'CLIPFORGE_S3_ENDPOINT_URL',
+            'CLIPFORGE_S3_BUCKET', 'CLIPFORGE_S3_ACCESS_KEY_ID', 'CLIPFORGE_S3_SECRET_ACCESS_KEY'
+          )
+          $missing = @($required | Where-Object { [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($_)) })
+          if ($missing.Count -gt 0) {
+            Write-Error ("Required repository Actions secrets are missing: " + ($missing -join ', '))
+            exit 1
+          }
+          $endpoint = [Uri]::new($env:CLIPFORGE_S3_ENDPOINT_URL)
+          if ($endpoint.Scheme -cne 'https' -or $endpoint.Host -cne 't3.storage.dev' -or
+              $endpoint.AbsolutePath -notin @('', '/') -or $endpoint.Query -or $endpoint.Fragment -or $endpoint.UserInfo) {
+            Write-Error 'Object storage must target the Tigris HTTPS origin.'
+            exit 1
+          }
+          if ($env:CLIPFORGE_S3_BUCKET -cne 'clipforge-prod-media') {
+            Write-Error 'Object storage must target the private ClipForge bucket.'
+            exit 1
+          }
+          Write-Output 'Required secrets are configured; Tigris endpoint, bucket, and auto signing region are fixed.'
+      - name: Install locked application and storage dependencies
+        run: uv sync --locked --extra dev --extra storage
+      - name: Download and verify the authorized source
+        shell: bash
+        run: |
+          set -euo pipefail
+          media_path="$RUNNER_TEMP/sintel-1024-surround.mp4"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --tlsv1.2 --max-redirs 5 --output "$media_path" "$SINTEL_SOURCE_URL"
+          actual_size="$(wc -c < "$media_path" | tr -d '[:space:]')"
+          [[ "$actual_size" == "$SINTEL_SOURCE_SIZE" ]] || {
+            echo 'Downloaded source size did not match the pinned record.' >&2
+            exit 1
+          }
+          printf '%s  %s\n' "$SINTEL_SOURCE_SHA256" "$media_path" | sha256sum --check
+          ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "$media_path"
+      - name: Ingest once and enqueue one idempotent transcription
+        shell: bash
+        run: |
+          set -euo pipefail
+          media_path="$RUNNER_TEMP/sintel-1024-surround.mp4"
+          source_output="$(uv run --locked clipforge sources add "$media_path" \
+            --rights-confirmed --actor "clipforge-owner-approved-source" \
+            --source-kind AUTHORIZED_URL --evidence "$SINTEL_RIGHTS_EVIDENCE" \
+            --max-duration-seconds 900)"
+          printf '%s\n' "$source_output"
+          grep -F "rights=AUTHORIZED; publishing_ready=True; source_kind=AUTHORIZED_URL; sha256=$SINTEL_SOURCE_SHA256" \
+            <<< "$source_output"
+          source_id="$(sed -nE 's/^Source ([0-9a-f-]{36}) ingested;.*/\1/p' <<< "$source_output")"
+          [[ "$source_id" =~ ^[0-9a-f-]{36}$ ]] || {
+            echo 'Source ingestion did not return exactly one valid source ID.' >&2
+            exit 1
+          }
+          job_output="$(uv run --locked clipforge jobs enqueue-transcription "$source_id")"
+          printf '%s\n' "$job_output"
+          grep -E '^Transcription job [0-9a-f-]{36}: QUEUED \(0/5\)$' <<< "$job_output"

@@ -1,0 +1,238 @@
+name: Operations recovery
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      run_transcription_worker:
+        description: "Process one queued CPU transcription job after DB and storage preflight pass"
+        required: true
+        default: false
+        type: boolean
+      run_storage_probe:
+        description: "Upload, verify, download and delete one temporary private object"
+        required: true
+        default: false
+        type: boolean
+      run_transcript_readback:
+        description: "Read the completed Sintel job/transcript twice in separate hosted jobs"
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: operations-recovery
+  cancel-in-progress: false
+
+jobs:
+  recover-and-clean:
+    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.run_transcript_readback == false) || (github.event_name == 'schedule' && vars.CLIPFORGE_AUTOMATION_ENABLED == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
+      TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
+      CLIPFORGE_PUBLISHING_ENABLED: "false"
+      CLIPFORGE_SUBMISSION_ENABLED: "false"
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install uv
+        run: python -m pip install --disable-pip-version-check uv==0.10.10
+      - name: Verify required secrets are configured
+        shell: pwsh
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:TURSO_DATABASE_URL) -or
+              [string]::IsNullOrWhiteSpace($env:TURSO_AUTH_TOKEN)) {
+            Write-Error "Set repository Actions secrets TURSO_DATABASE_URL and TURSO_AUTH_TOKEN."
+            exit 1
+          }
+      - name: Install locked dependencies
+        run: uv sync --locked --extra dev
+      - name: Recover stale jobs and leases
+        run: uv run --locked clipforge jobs recover
+      - name: Remove aged partial local artifacts
+        run: |
+          uv run --locked clipforge setup
+          uv run --locked clipforge cleanup --older-than-days 7
+
+  object-storage-probe:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_storage_probe && inputs.run_transcript_readback == false }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      CLIPFORGE_MEDIA_STORAGE_BACKEND: r2
+      CLIPFORGE_S3_ENDPOINT_URL: ${{ secrets.CLIPFORGE_S3_ENDPOINT_URL }}
+      CLIPFORGE_S3_BUCKET: ${{ secrets.CLIPFORGE_S3_BUCKET }}
+      CLIPFORGE_S3_REGION: auto
+      CLIPFORGE_S3_ACCESS_KEY_ID: ${{ secrets.CLIPFORGE_S3_ACCESS_KEY_ID }}
+      CLIPFORGE_S3_SECRET_ACCESS_KEY: ${{ secrets.CLIPFORGE_S3_SECRET_ACCESS_KEY }}
+      CLIPFORGE_PUBLISHING_ENABLED: "false"
+      CLIPFORGE_SUBMISSION_ENABLED: "false"
+      CLIPFORGE_PRODUCTION_ENABLED: "false"
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install uv
+        run: python -m pip install --disable-pip-version-check uv==0.10.10
+      - name: Verify required private storage secrets
+        shell: pwsh
+        run: |
+          $required = @(
+            'CLIPFORGE_S3_ENDPOINT_URL', 'CLIPFORGE_S3_BUCKET',
+            'CLIPFORGE_S3_ACCESS_KEY_ID', 'CLIPFORGE_S3_SECRET_ACCESS_KEY'
+          )
+          $missing = @($required | Where-Object { [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($_)) })
+          if ($missing.Count -gt 0) {
+            Write-Error ("Configure repository Actions secrets: " + ($missing -join ', '))
+            exit 1
+          }
+      - name: Verify Tigris endpoint and bucket mapping
+        shell: pwsh
+        run: |
+          $endpoint = $null
+          try { $endpoint = [Uri]::new($env:CLIPFORGE_S3_ENDPOINT_URL) } catch { }
+          if ($null -eq $endpoint -or
+              $endpoint.Scheme -cne 'https' -or
+              $endpoint.Host -cne 't3.storage.dev' -or
+              $endpoint.AbsolutePath -notin @('', '/') -or
+              $endpoint.Query -or $endpoint.Fragment -or
+              $endpoint.UserInfo) {
+            Write-Error 'CLIPFORGE_S3_ENDPOINT_URL must be the Tigris global HTTPS origin.'
+            exit 1
+          }
+          if ($env:CLIPFORGE_S3_BUCKET -cne 'clipforge-prod-media') {
+            Write-Error 'CLIPFORGE_S3_BUCKET must target clipforge-prod-media.'
+            exit 1
+          }
+          Write-Output 'Tigris endpoint, bucket mapping, and auto signing region verified; no secret values printed.'
+      - name: Install locked storage dependencies
+        run: uv sync --locked --extra storage
+      - name: Verify private object upload and recovery
+        run: uv run --locked clipforge storage probe
+
+  transcription-worker:
+    needs: [recover-and-clean, object-storage-probe]
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_transcription_worker && inputs.run_storage_probe && inputs.run_transcript_readback == false }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
+      TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
+      CLIPFORGE_MEDIA_STORAGE_BACKEND: r2
+      CLIPFORGE_S3_ENDPOINT_URL: ${{ secrets.CLIPFORGE_S3_ENDPOINT_URL }}
+      CLIPFORGE_S3_BUCKET: ${{ secrets.CLIPFORGE_S3_BUCKET }}
+      CLIPFORGE_S3_REGION: auto
+      CLIPFORGE_S3_ACCESS_KEY_ID: ${{ secrets.CLIPFORGE_S3_ACCESS_KEY_ID }}
+      CLIPFORGE_S3_SECRET_ACCESS_KEY: ${{ secrets.CLIPFORGE_S3_SECRET_ACCESS_KEY }}
+      CLIPFORGE_PUBLISHING_ENABLED: "false"
+      CLIPFORGE_SUBMISSION_ENABLED: "false"
+      CLIPFORGE_PRODUCTION_ENABLED: "false"
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install uv
+        run: python -m pip install --disable-pip-version-check uv==0.10.10
+      - name: Verify remote database and private storage secrets
+        shell: pwsh
+        run: |
+          $required = @(
+            'TURSO_DATABASE_URL', 'TURSO_AUTH_TOKEN', 'CLIPFORGE_S3_ENDPOINT_URL',
+            'CLIPFORGE_S3_BUCKET', 'CLIPFORGE_S3_ACCESS_KEY_ID', 'CLIPFORGE_S3_SECRET_ACCESS_KEY'
+          )
+          $missing = @($required | Where-Object { [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($_)) })
+          if ($missing.Count -gt 0) {
+            Write-Error ("Configure repository Actions secrets: " + ($missing -join ', '))
+            exit 1
+          }
+      - name: Install locked CPU and storage dependencies
+        run: uv sync --locked --extra dev --extra processing --extra storage
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes ffmpeg
+      - name: Apply schema migrations
+        run: uv run --locked clipforge setup
+      - name: Process one due transcription job
+        run: uv run --locked clipforge jobs work
+
+  transcript-readback-first:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_transcript_readback }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      transcript_sha256: ${{ steps.readback.outputs.transcript_sha256 }}
+      transcript_status: ${{ steps.readback.outputs.transcript_status }}
+      segment_count: ${{ steps.readback.outputs.segment_count }}
+    env:
+      TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
+      TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
+      CLIPFORGE_PUBLISHING_ENABLED: "false"
+      CLIPFORGE_SUBMISSION_ENABLED: "false"
+      CLIPFORGE_PRODUCTION_ENABLED: "false"
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install uv
+        run: python -m pip install --disable-pip-version-check uv==0.10.10
+      - name: Install locked dependencies
+        run: uv sync --locked --extra dev
+      - name: Read exact job, transcript, and source attribution
+        id: readback
+        run: uv run --locked python scripts/verify_sintel_transcript.py --print-segments
+
+  transcript-readback-second:
+    needs: transcript-readback-first
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_transcript_readback && needs.transcript-readback-first.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
+      TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
+      EXPECTED_TRANSCRIPT_SHA256: ${{ needs.transcript-readback-first.outputs.transcript_sha256 }}
+      CLIPFORGE_PUBLISHING_ENABLED: "false"
+      CLIPFORGE_SUBMISSION_ENABLED: "false"
+      CLIPFORGE_PRODUCTION_ENABLED: "false"
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install uv
+        run: python -m pip install --disable-pip-version-check uv==0.10.10
+      - name: Install locked dependencies
+        run: uv sync --locked --extra dev
+      - name: Independently refetch and compare transcript
+        run: uv run --locked python scripts/verify_sintel_transcript.py
